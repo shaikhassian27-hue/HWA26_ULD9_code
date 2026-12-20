@@ -1,0 +1,319 @@
+from flask import Flask, request, jsonify, send_from_directory, g
+from flask_cors import CORS
+import math
+import time
+import os
+import jwt
+import bcrypt
+from collections import defaultdict
+from functools import wraps
+from dotenv import load_dotenv
+from flask_limiter import Limiter
+from flask_limiter.util import get_remote_address
+
+load_dotenv()
+
+app = Flask(__name__, static_folder="public", static_url_path="")
+CORS(app)
+
+SECRET_KEY = os.getenv("SECRET_KEY", "fallback-secret-key")
+
+limiter = Limiter(
+    get_remote_address,
+    app=app,
+    default_limits=["200 per minute"],
+    storage_uri="memory://"
+)
+
+STALE_AFTER_SEC = 30
+TRAIL_LEN = 25
+ALERT_DISTANCE_M = 50
+
+devices = {
+    "TRUCK-01": {"lat": 20.5937, "lng": 78.9629, "speed": 15.4, "sats": 8, "ts": time.time()},
+    "TRUCK-02": {"lat": 20.6010, "lng": 78.9700, "speed": 0.0, "sats": 10, "ts": time.time()}
+}
+history = defaultdict(list)
+for did, entry in devices.items():
+    history[did].append(entry)
+
+# Hashed passwords for users
+# admin: adminpass -> hashed
+# supervisor: superpass -> hashed
+# driver: driverpass -> hashed
+USERS = {
+    "admin": {
+        "password_hash": bcrypt.hashpw("adminpass".encode('utf-8'), bcrypt.gensalt()).decode('utf-8'),
+        "role": "admin"
+    },
+    "supervisor": {
+        "password_hash": bcrypt.hashpw("superpass".encode('utf-8'), bcrypt.gensalt()).decode('utf-8'),
+        "role": "supervisor"
+    },
+    "driver": {
+        "password_hash": bcrypt.hashpw("driverpass".encode('utf-8'), bcrypt.gensalt()).decode('utf-8'),
+        "role": "driver"
+    }
+}
+
+audit_logs = []
+alert_history = []
+
+def log_audit(username, role, action, details):
+    audit_logs.append({
+        "timestamp": time.time(),
+        "username": username,
+        "role": role,
+        "action": action,
+        "details": details
+    })
+
+def token_required(allowed_roles=None):
+    def decorator(f):
+        @wraps(f)
+        def decorated(*args, **kwargs):
+            token = None
+            if "Authorization" in request.headers:
+                auth_header = request.headers["Authorization"]
+                if auth_header.startswith("Bearer "):
+                    token = auth_header.split(" ")[1]
+            if not token:
+                return jsonify({"error": "Token is missing!"}), 401
+            try:
+                data = jwt.decode(token, SECRET_KEY, algorithms=["HS256"])
+                g.current_user = data["username"]
+                g.current_role = data["role"]
+            except Exception as e:
+                return jsonify({"error": "Token is invalid!", "details": str(e)}), 401
+
+            if allowed_roles and g.current_role not in allowed_roles:
+                return jsonify({"error": "Access forbidden: insufficient rights"}), 403
+
+            return f(*args, **kwargs)
+        return decorated
+    return decorator
+
+def haversine(lat1, lng1, lat2, lng2):
+    R = 6371000
+    dlat = math.radians(lat2 - lat1)
+    dlng = math.radians(lng2 - lng1)
+    a = math.sin(dlat/2)**2 + math.cos(math.radians(lat1))*math.cos(math.radians(lat2))*math.sin(dlng/2)**2
+    return 2 * R * math.asin(math.sqrt(a))
+
+def compute_state(did, entry, now):
+    if now - entry["ts"] > STALE_AFTER_SEC:
+        return "offline"
+    if entry["speed"] > 1.0:
+        return "moving"
+
+    stopped_since = entry["ts"]
+    # Look back in history to find when it actually stopped
+    for h in reversed(history[did]):
+        if h["speed"] > 1.0:
+            stopped_since = h["ts"]
+            break
+        else:
+            stopped_since = h["ts"] # Keep updating if all history is 0
+
+    stopped_min = (now - stopped_since) / 60.0
+    if stopped_min < 30:
+        return "stopped_short"
+    if stopped_min < 60:
+        return "stopped_medium"
+    return "stopped_long"
+
+@app.errorhandler(Exception)
+def handle_exception(e):
+    # Ensure errors never crash the app and return a clean JSON response
+    return jsonify({"error": "Internal server error", "message": str(e)}), 500
+
+@app.route("/")
+def index():
+    return send_from_directory(app.static_folder, "index.html")
+
+@app.route("/api/auth/login", methods=["POST"])
+@limiter.limit("10 per minute")
+def login():
+    data = request.get_json(silent=True) or {}
+    username = data.get("username")
+    password = data.get("password")
+
+    if not username or not password or username not in USERS:
+        return jsonify({"error": "Invalid credentials"}), 401
+
+    user_record = USERS[username]
+    if bcrypt.checkpw(password.encode('utf-8'), user_record["password_hash"].encode('utf-8')):
+        token = jwt.encode({
+            "username": username,
+            "role": user_record["role"],
+            "exp": time.time() + 86400
+        }, SECRET_KEY, algorithm="HS256")
+
+        log_audit(username, user_record["role"], "LOGIN", f"User {username} logged in successfully")
+        return jsonify({"token": token, "username": username, "role": user_record["role"]})
+
+    return jsonify({"error": "Invalid credentials"}), 401
+
+@app.route("/api/location", methods=["POST"])
+@limiter.limit("60 per minute")
+def location():
+    try:
+        data = request.get_json(force=True)
+        did = str(data.get("device_id", "UNKNOWN"))
+        lat = float(data.get("lat", 0))
+        lng = float(data.get("lng", 0))
+        speed = float(data.get("speed", 0))
+        sats = int(data.get("sats", 0))
+
+        entry = {"lat": lat, "lng": lng, "speed": speed, "sats": sats, "ts": time.time()}
+        devices[did] = entry
+        history[did].append(entry)
+        if len(history[did]) > 200:
+            history[did].pop(0)
+        return jsonify({"status": "ok", "device_id": did})
+    except Exception as e:
+        return jsonify({"error": "Invalid input format", "details": str(e)}), 400
+
+@app.route("/api/devices")
+@token_required(allowed_roles=["driver", "supervisor", "admin"])
+def devices_api():
+    now = time.time()
+    out = []
+    for did, e in devices.items():
+        state = compute_state(did, e, now)
+        stopped_since = None
+        if state in ("stopped_short", "stopped_medium", "stopped_long"):
+            for h in reversed(history[did]):
+                if h["speed"] > 1.0:
+                    stopped_since = h["ts"]
+                    break
+        out.append({
+            "device_id": did,
+            "lat": e["lat"], "lng": e["lng"], "speed": e["speed"], "sats": e["sats"],
+            "ts": e["ts"],
+            "state": state,
+            "last_seen": int(now - e["ts"]),
+            "stopped_since": stopped_since,
+            "trail": [{"lat": h["lat"], "lng": h["lng"]} for h in history[did][-TRAIL_LEN:]],
+        })
+    return jsonify(out)
+
+@app.route("/api/alerts")
+@token_required(allowed_roles=["supervisor", "admin"])
+def alerts():
+    dlist = list(devices.items())
+    result = []
+    now = time.time()
+    for did, e in dlist:
+        # Stationary alert (> 1 minute)
+        state = compute_state(did, e, now)
+        if state in ("stopped_short", "stopped_medium", "stopped_long"):
+            stopped_since = e["ts"]
+            for h in reversed(history[did]):
+                if h["speed"] > 1.0:
+                    stopped_since = h["ts"]
+                    break
+                else:
+                    stopped_since = h["ts"]
+
+            stopped_dur = now - stopped_since
+            if stopped_dur > 60: # 1 minute
+                alert_item = {
+                    "timestamp": now,
+                    "type": "stationary",
+                    "device": did,
+                    "lat": e["lat"],
+                    "lng": e["lng"],
+                    "detail": f"Stationary for {int(stopped_dur/60)}m {int(stopped_dur%60)}s"
+                }
+                result.append(alert_item)
+                if not alert_history or alert_history[-1].get("device") != did or alert_history[-1].get("type") != "stationary" or (now - alert_history[-1].get("timestamp", 0) > 60):
+                    alert_history.append(alert_item)
+                    if len(alert_history) > 100:
+                        alert_history.pop(0)
+
+    for i in range(len(dlist)):
+        for j in range(i + 1, len(dlist)):
+            (aid, ae), (bid, be) = dlist[i], dlist[j]
+            dist = haversine(ae["lat"], ae["lng"], be["lat"], be["lng"])
+            if dist <= ALERT_DISTANCE_M:
+                mid_lat = (ae["lat"] + be["lat"]) / 2
+                mid_lng = (ae["lng"] + be["lng"]) / 2
+                alert_item = {
+                    "timestamp": now,
+                    "type": "proximity",
+                    "device": f"{aid} + {bid}",
+                    "lat": mid_lat,
+                    "lng": mid_lng,
+                    "distance_m": round(dist, 1),
+                    "detail": f"{aid} and {bid} within {ALERT_DISTANCE_M}m"
+                }
+                result.append(alert_item)
+                if not alert_history or alert_history[-1].get("device") != f"{aid} + {bid}" or (now - alert_history[-1].get("timestamp", 0) > 60):
+                    alert_history.append(alert_item)
+                    if len(alert_history) > 100:
+                        alert_history.pop(0)
+    return jsonify(result)
+
+@app.route("/api/alert-history")
+@token_required(allowed_roles=["supervisor", "admin"])
+def get_alert_history():
+    return jsonify(alert_history)
+
+@app.route("/api/topspeed")
+@token_required(allowed_roles=["supervisor", "admin"])
+def topspeed():
+    ranked = [{"device_id": did, **e} for did, e in sorted(
+        devices.items(), key=lambda x: x[1]["speed"], reverse=True)[:10]]
+    return jsonify(ranked)
+
+@app.route("/api/history/<device_id>")
+@token_required(allowed_roles=["supervisor", "admin"])
+def history_api(device_id):
+    return jsonify(history.get(device_id, []))
+
+@app.route("/api/audit-logs")
+@token_required(allowed_roles=["admin"])
+def get_audit_logs():
+    return jsonify(audit_logs)
+
+@app.route("/api/weather")
+@token_required(allowed_roles=["driver", "supervisor", "admin"])
+def weather():
+    lat = float(request.args.get("lat", 20.5937))
+    lng = float(request.args.get("lng", 78.9629))
+    try:
+        import urllib.request, json
+        url = f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lng}&current_weather=true&hourly=temperature_2m,weathercode,visibility&timezone=auto"
+        with urllib.request.urlopen(url) as resp:
+            data = json.loads(resp.read().decode())
+        current = data.get("current_weather", {})
+        hourly = data.get("hourly", {})
+        result = {
+            "temperature": current.get("temperature"),
+            "weathercode": current.get("weathercode"),
+            "visibility": hourly.get("visibility", [None])[-1] if hourly.get("visibility") else None,
+        }
+        if result.get("weathercode") is not None:
+            result["weather_description"] = weather_description(result["weathercode"])
+        return jsonify(result)
+    except Exception as e:
+        return jsonify({"error": f"Weather fetch failed: {str(e)}"}), 500
+
+def weather_description(code):
+    codes = {
+        0: "Clear sky", 1: "Mainly clear", 2: "Partly cloudy", 3: "Overcast",
+        45: "Fog", 48: "Depositing rime fog", 51: "Light drizzle", 53: "Moderate drizzle",
+        55: "Dense drizzle", 56: "Light freezing drizzle", 57: "Dense freezing drizzle",
+        61: "Slight rain", 63: "Moderate rain", 65: "Heavy rain", 66: "Light freezing rain",
+        67: "Heavy freezing rain", 71: "Slight snow fall", 73: "Moderate snow fall",
+        75: "Heavy snow fall", 77: "Snow grains", 80: "Slight rain showers",
+        81: "Moderate rain showers", 82: "Violent rain showers", 85: "Slight snow showers",
+        86: "Heavy snow showers", 95: "Thunderstorm", 96: "Thunderstorm with slight hail",
+        99: "Thunderstorm with heavy hail",
+    }
+    return codes.get(code, "Unknown")
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 5000))
+    app.run(host="0.0.0.0", port=port, debug=False)
